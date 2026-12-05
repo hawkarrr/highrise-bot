@@ -1,0 +1,45 @@
+# Render Blueprint for Highrise Ultimate Game Bot
+# Deploy as a Render Background Worker paired with Managed PostgreSQL.
+# Note: Free Web Services sleep on inactivity and use ephemeral local storage, and
+# free Background Workers are unavailable on Render. Use a paid Background Worker
+# plan (e.g., starter) for reliable 24/7 operation.
+
+databases:
+  - name: highrise-bot-db
+    databaseName: highrise_game_bot
+    user: highrise_bot
+    plan: basic-256mb
+
+services:
+  - type: worker
+    name: highrise-ultimate-game-bot
+    runtime: python
+    plan: starter
+    autoDeploy: true
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: HIGHRISE_BOT_TOKEN
+        sync: false
+      - key: HIGHRISE_ROOM_ID
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: highrise-bot-db
+          property: connectionString
+      - key: LOG_LEVEL
+        value: INFO
+      - key: STARTING_COINS
+        value: "100"
+      - key: DAILY_REWARD_COINS
+        value: "100"
+      - key: QUIZ_REWARD_COINS
+        value: "50"
+      - key: GUESSING_REWARD_COINS
+        value: "50"
+      - key: ELIMINATION_REWARD_COINS
+        value: "100"
+      - key: CHALLENGE_REWARD_COINS
+        value: "40"
