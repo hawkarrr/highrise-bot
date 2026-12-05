@@ -34,7 +34,7 @@ class PermissionSystem:
     Central authority for OWNER, MODERATOR, and PLAYER role verification.
 
     - Owner is identified strictly via permanent `OWNER_ID` from configuration.
-    - Moderators are stored in PostgreSQL by permanent `user_id` (never username alone).
+    - Moderators are stored in Cloud Firestore by permanent `user_id` (never username alone).
     """
 
     def __init__(

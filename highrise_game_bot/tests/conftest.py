@@ -1,14 +1,23 @@
-"""Shared pytest fixtures with in-memory repositories and mocked Highrise SDK clients."""
+"""Shared pytest fixtures with stateful Firestore client mock and mocked Highrise SDK clients."""
 
 from __future__ import annotations
 
+import copy
+import json
 import sys
-from dataclasses import dataclass, field, replace
+import threading
+import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from google.api_core.exceptions import Aborted, AlreadyExists, NotFound
+from google.cloud.firestore_v1 import FieldFilter, Query
+from google.cloud.firestore_v1.base_aggregation import AggregationResult
 from highrise.models import AnchorPosition, GetRoomUsersRequest, Position, User
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -16,485 +25,527 @@ if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
 from config import BotConfig
+from database.db import DatabaseManager
 from database.models import (
     BotSettingRecord,
-    DailyRewardRecord,
     GameHistoryRecord,
-    GamePlayerRecord,
     ModerationLogRecord,
     ModeratorRecord,
     PlayerRecord,
     TransactionRecord,
     compute_rank,
 )
-from database.repositories import (
-    DuplicateDailyClaimError,
-    DuplicateRewardError,
-    InsufficientBalanceError,
-)
 from main import AppContext, build_app_context
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+def generate_test_service_account_dict(project_id: str = "highrise-bot-test") -> dict[str, Any]:
+    """Generate an ephemeral valid service-account JSON dict at test runtime (never hardcoded)."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    return {
+        "type": "service_account",
+        "project_id": project_id,
+        "private_key_id": f"test-key-{uuid.uuid4().hex[:12]}",
+        "private_key": pem,
+        "client_email": f"bot-test@{project_id}.iam.gserviceaccount.com",
+        "client_id": "100000000000000000001",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+        "client_x509_cert_url": f"https://www.googleapis.com/robot/v1/metadata/x509/bot-test%40{project_id}.iam.gserviceaccount.com",
+    }
 
 
-@dataclass
-class InMemoryStore:
-    """In-memory relational tables mirroring PostgreSQL schema constraints."""
+class FakeDocumentSnapshot:
+    """In-memory snapshot matching `google.cloud.firestore_v1.base_document.DocumentSnapshot`."""
 
-    players: dict[str, PlayerRecord] = field(default_factory=dict)
-    moderators: dict[str, ModeratorRecord] = field(default_factory=dict)
-    transactions: list[TransactionRecord] = field(default_factory=list)
-    tx_refs: set[str] = field(default_factory=set)
-    daily_claims: dict[tuple[str, date], DailyRewardRecord] = field(default_factory=dict)
-    games: dict[str, GameHistoryRecord] = field(default_factory=dict)
-    game_players: dict[tuple[str, str], GamePlayerRecord] = field(default_factory=dict)
-    mod_logs: list[ModerationLogRecord] = field(default_factory=list)
-    settings: dict[str, BotSettingRecord] = field(default_factory=dict)
-    _seq: int = 0
-
-    def next_id(self) -> int:
-        self._seq += 1
-        return self._seq
-
-
-class FakePlayerRepository:
-    def __init__(self, store: InMemoryStore, starting_coins: int = 100) -> None:
-        self._store = store
-        self._starting_coins = starting_coins
-
-    async def ensure_player(self, user_id: str, username: str) -> PlayerRecord:
-        now = _utcnow()
-        existing = self._store.players.get(user_id)
-        if existing is None:
-            rank = compute_rank(wins=0, games_played=0, coins=self._starting_coins)
-            rec = PlayerRecord(
-                user_id=user_id,
-                username=username,
-                coins=self._starting_coins,
-                games_played=0,
-                wins=0,
-                losses=0,
-                challenges_completed=0,
-                rank=rank,
-                registered_at=now,
-                last_activity=now,
-            )
-            self._store.players[user_id] = rec
-            ref = f"init:{user_id}"
-            if ref not in self._store.tx_refs:
-                self._store.tx_refs.add(ref)
-                self._store.transactions.append(
-                    TransactionRecord(
-                        id=self._store.next_id(),
-                        user_id=user_id,
-                        amount=self._starting_coins,
-                        balance_after=self._starting_coins,
-                        tx_type="starting_balance",
-                        reason="Initial player registration",
-                        reference_id=ref,
-                        actor_id=user_id,
-                        created_at=now,
-                    )
-                )
-            return rec
-
-        rank = compute_rank(
-            wins=existing.wins,
-            games_played=existing.games_played,
-            coins=existing.coins,
-        )
-        updated = replace(existing, username=username, rank=rank, last_activity=now)
-        self._store.players[user_id] = updated
-        return updated
-
-    async def get_by_id(self, user_id: str) -> PlayerRecord | None:
-        return self._store.players.get(user_id)
-
-    async def find_by_username(self, username: str) -> list[PlayerRecord]:
-        target = username.strip().lower()
-        matches = [p for p in self._store.players.values() if p.username.lower() == target]
-        matches.sort(key=lambda p: p.last_activity, reverse=True)
-        return matches
-
-    async def get_top_richest(self, limit: int = 10) -> list[PlayerRecord]:
-        items = list(self._store.players.values())
-        items.sort(key=lambda p: (-p.coins, -p.wins, p.registered_at))
-        return items[:limit]
-
-    async def get_top_winners(self, limit: int = 10) -> list[PlayerRecord]:
-        items = list(self._store.players.values())
-        items.sort(key=lambda p: (-p.wins, -p.coins, p.registered_at))
-        return items[:limit]
-
-    async def record_game_outcome(
+    def __init__(
         self,
-        user_id: str,
-        *,
-        won: bool = False,
-        lost: bool = False,
-        challenge_completed: bool = False,
-    ) -> PlayerRecord | None:
-        existing = self._store.players.get(user_id)
-        if existing is None:
-            return None
-        new_games = existing.games_played + (1 if (won or lost) else 0)
-        new_wins = existing.wins + (1 if won else 0)
-        new_losses = existing.losses + (1 if lost else 0)
-        new_challenges = existing.challenges_completed + (1 if challenge_completed else 0)
-        new_rank = compute_rank(wins=new_wins, games_played=new_games, coins=existing.coins)
-        updated = replace(
-            existing,
-            games_played=new_games,
-            wins=new_wins,
-            losses=new_losses,
-            challenges_completed=new_challenges,
-            rank=new_rank,
-            last_activity=_utcnow(),
-        )
-        self._store.players[user_id] = updated
-        return updated
+        doc_id: str,
+        data: dict[str, Any] | None,
+        reference: "FakeDocumentReference",
+    ) -> None:
+        self.id = doc_id
+        self.reference = reference
+        self._data = copy.deepcopy(data) if data is not None else None
+
+    @property
+    def exists(self) -> bool:
+        return self._data is not None
+
+    def to_dict(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self._data) if self._data is not None else None
+
+    def get(self, field_path: str) -> Any:
+        if self._data is None:
+            raise KeyError(field_path)
+        return copy.deepcopy(self._data.get(field_path))
 
 
-class FakeModeratorRepository:
-    def __init__(self, store: InMemoryStore) -> None:
-        self._store = store
+class FakeDocumentReference:
+    """In-memory document reference matching Cloud Firestore DocumentReference semantics."""
 
-    async def is_moderator(self, user_id: str) -> bool:
-        return user_id in self._store.moderators
+    def __init__(self, client: "FakeFirestoreClient", collection_name: str, doc_id: str) -> None:
+        self._client = client
+        self._collection_name = collection_name
+        self.id = doc_id
+        self.path = f"{collection_name}/{doc_id}"
 
-    async def add_moderator(
-        self, user_id: str, username: str, appointed_by: str
-    ) -> tuple[ModeratorRecord, bool]:
-        existing = self._store.moderators.get(user_id)
-        if existing is not None:
-            if existing.username != username:
-                existing = replace(existing, username=username)
-                self._store.moderators[user_id] = existing
-            return existing, False
-
-        rec = ModeratorRecord(
-            id=self._store.next_id(),
-            user_id=user_id,
-            username=username,
-            appointed_by=appointed_by,
-            appointed_at=_utcnow(),
-        )
-        self._store.moderators[user_id] = rec
-        return rec, True
-
-    async def remove_moderator(self, user_id: str) -> bool:
-        return self._store.moderators.pop(user_id, None) is not None
-
-    async def list_moderators(self) -> list[ModeratorRecord]:
-        mods = list(self._store.moderators.values())
-        mods.sort(key=lambda m: m.appointed_at)
-        return mods
-
-
-class FakeEconomyRepository:
-    def __init__(self, store: InMemoryStore) -> None:
-        self._store = store
-
-    async def apply_delta(
+    def get(
         self,
-        user_id: str,
-        delta: int,
-        *,
-        tx_type: str,
-        reason: str,
-        reference_id: str | None = None,
-        actor_id: str | None = None,
-    ) -> tuple[PlayerRecord, TransactionRecord]:
-        player = self._store.players.get(user_id)
-        if player is None:
-            raise LookupError(f"Player '{user_id}' not found.")
+        field_paths: Any = None,
+        transaction: "FakeTransaction | None" = None,
+        **_: Any,
+    ) -> FakeDocumentSnapshot:
+        _ = field_paths
+        if transaction is not None:
+            return transaction._read(self)
+        with self._client._lock:
+            coll = self._client._collections.get(self._collection_name, {})
+            return FakeDocumentSnapshot(self.id, coll.get(self.id), self)
 
-        new_balance = player.coins + delta
-        if new_balance < 0:
-            raise InsufficientBalanceError(
-                f"Insufficient balance: has {player.coins}, tried to deduct {abs(delta)}."
-            )
+    def set(self, document_data: dict[str, Any], merge: bool = False, **_: Any) -> None:
+        with self._client._lock:
+            coll = self._client._collections.setdefault(self._collection_name, {})
+            if merge and self.id in coll:
+                merged = copy.deepcopy(coll[self.id])
+                merged.update(copy.deepcopy(document_data))
+                coll[self.id] = merged
+            else:
+                coll[self.id] = copy.deepcopy(document_data)
 
-        if reference_id is not None:
-            if reference_id in self._store.tx_refs:
-                raise DuplicateRewardError(
-                    f"Duplicate reward rejected for reference_id={reference_id}"
-                )
-            self._store.tx_refs.add(reference_id)
+    def update(self, field_updates: dict[str, Any], **_: Any) -> None:
+        with self._client._lock:
+            coll = self._client._collections.get(self._collection_name, {})
+            if self.id not in coll:
+                raise NotFound(f"Document {self.path} does not exist.")
+            updated = copy.deepcopy(coll[self.id])
+            updated.update(copy.deepcopy(field_updates))
+            coll[self.id] = updated
 
-        now = _utcnow()
-        tx = TransactionRecord(
-            id=self._store.next_id(),
-            user_id=user_id,
-            amount=delta,
-            balance_after=new_balance,
-            tx_type=tx_type,
-            reason=reason,
-            reference_id=reference_id,
-            actor_id=actor_id,
-            created_at=now,
-        )
-        self._store.transactions.append(tx)
+    def delete(self, **_: Any) -> None:
+        with self._client._lock:
+            coll = self._client._collections.get(self._collection_name, {})
+            coll.pop(self.id, None)
 
-        new_rank = compute_rank(
-            wins=player.wins, games_played=player.games_played, coins=new_balance
-        )
-        updated = replace(player, coins=new_balance, rank=new_rank, last_activity=now)
-        self._store.players[user_id] = updated
-        return updated, tx
 
-    async def set_balance(
+class FakeAggregationQuery:
+    """Mimics `AggregationQuery.get()` returning `[[AggregationResult]]`."""
+
+    def __init__(self, value: int | float, alias: str = "field_0") -> None:
+        self._value = value
+        self._alias = alias
+
+    def get(self, **_: Any) -> list[list[AggregationResult]]:
+        return [[AggregationResult(self._alias, self._value)]]
+
+
+def _matches_filter(doc: dict[str, Any], field_path: str, op: str, value: Any) -> bool:
+    actual = doc.get(field_path)
+    if op == "==":
+        return actual == value
+    if op == "!=":
+        return actual != value
+    if op == "<":
+        return actual is not None and actual < value
+    if op == "<=":
+        return actual is not None and actual <= value
+    if op == ">":
+        return actual is not None and actual > value
+    if op == ">=":
+        return actual is not None and actual >= value
+    if op == "in":
+        return actual in value
+    raise ValueError(f"Unsupported FakeQuery operator: {op}")
+
+
+class FakeQuery:
+    """In-memory query supporting `FieldFilter`, `order_by`, `limit`, `count`, and `sum`."""
+
+    def __init__(
         self,
-        user_id: str,
-        new_balance: int,
+        client: "FakeFirestoreClient",
+        collection_name: str,
         *,
-        actor_id: str,
-        reason: str = "Owner setcoins",
-    ) -> tuple[PlayerRecord, TransactionRecord]:
-        if new_balance < 0:
-            raise ValueError("Balance cannot be negative.")
-        player = self._store.players.get(user_id)
-        if player is None:
-            raise LookupError(f"Player '{user_id}' not found.")
+        filters: list[tuple[str, str, Any]] | None = None,
+        order_bys: list[tuple[str, str]] | None = None,
+        limit_val: int | None = None,
+    ) -> None:
+        self._client = client
+        self._collection_name = collection_name
+        self._filters = list(filters or [])
+        self._order_bys = list(order_bys or [])
+        self._limit_val = limit_val
 
-        delta = new_balance - player.coins
-        now = _utcnow()
-        tx = TransactionRecord(
-            id=self._store.next_id(),
-            user_id=user_id,
-            amount=delta,
-            balance_after=new_balance,
-            tx_type="admin_set",
-            reason=reason,
-            reference_id=None,
-            actor_id=actor_id,
-            created_at=now,
-        )
-        self._store.transactions.append(tx)
-        new_rank = compute_rank(
-            wins=player.wins, games_played=player.games_played, coins=new_balance
-        )
-        updated = replace(player, coins=new_balance, rank=new_rank, last_activity=now)
-        self._store.players[user_id] = updated
-        return updated, tx
-
-    async def claim_daily_reward(
-        self, user_id: str, amount: int, claim_date: date
-    ) -> tuple[PlayerRecord, DailyRewardRecord]:
-        if amount <= 0:
-            raise ValueError("Daily reward amount must be positive.")
-        player = self._store.players.get(user_id)
-        if player is None:
-            raise LookupError(f"Player '{user_id}' not found.")
-
-        key = (user_id, claim_date)
-        if key in self._store.daily_claims:
-            raise DuplicateDailyClaimError(
-                f"Daily reward already claimed for {claim_date.isoformat()}."
-            )
-
-        now = _utcnow()
-        daily = DailyRewardRecord(
-            id=self._store.next_id(),
-            user_id=user_id,
-            claim_date=claim_date,
-            amount=amount,
-            claimed_at=now,
-        )
-        self._store.daily_claims[key] = daily
-
-        new_balance = player.coins + amount
-        ref = f"daily:{user_id}:{claim_date.isoformat()}"
-        self._store.tx_refs.add(ref)
-        self._store.transactions.append(
-            TransactionRecord(
-                id=self._store.next_id(),
-                user_id=user_id,
-                amount=amount,
-                balance_after=new_balance,
-                tx_type="daily_reward",
-                reason="Daily reward claim",
-                reference_id=ref,
-                actor_id=user_id,
-                created_at=now,
-            )
-        )
-        new_rank = compute_rank(
-            wins=player.wins, games_played=player.games_played, coins=new_balance
-        )
-        updated = replace(player, coins=new_balance, rank=new_rank, last_activity=now)
-        self._store.players[user_id] = updated
-        return updated, daily
-
-
-class FakeGameRepository:
-    def __init__(self, store: InMemoryStore) -> None:
-        self._store = store
-
-    async def create_game(
+    def where(
         self,
+        field_path: str | None = None,
+        op_string: str | None = None,
+        value: Any = None,
         *,
-        game_id: str,
-        game_type: str,
-        started_by: str,
-        status: str = "lobby",
-        metadata: dict[str, Any] | None = None,
-    ) -> GameHistoryRecord:
-        rec = GameHistoryRecord(
-            id=self._store.next_id(),
-            game_id=game_id,
-            game_type=game_type,
-            status=status,
-            started_by=started_by,
-            winner_id=None,
-            winner_username=None,
-            reward_amount=0,
-            player_count=0,
-            metadata=dict(metadata or {}),
-            started_at=_utcnow(),
-            ended_at=None,
-        )
-        self._store.games[game_id] = rec
-        return rec
-
-    async def add_player(self, game_id: str, user_id: str, username: str) -> None:
-        key = (game_id, user_id)
-        existing = self._store.game_players.get(key)
-        if existing is None:
-            self._store.game_players[key] = GamePlayerRecord(
-                id=self._store.next_id(),
-                game_id=game_id,
-                user_id=user_id,
-                username=username,
-                score=0,
-                eliminated=False,
-                outcome=None,
-                rewarded=False,
-                joined_at=_utcnow(),
-            )
+        filter: FieldFilter | None = None,
+    ) -> "FakeQuery":
+        new_filters = list(self._filters)
+        if filter is not None:
+            new_filters.append((filter.field_path, filter.op_string, filter.value))
+        elif field_path is not None and op_string is not None:
+            new_filters.append((field_path, op_string, value))
         else:
-            self._store.game_players[key] = replace(existing, username=username)
+            raise ValueError("Specify filter=FieldFilter(...) or positional filter arguments.")
+        return FakeQuery(
+            self._client,
+            self._collection_name,
+            filters=new_filters,
+            order_bys=self._order_bys,
+            limit_val=self._limit_val,
+        )
 
-        game = self._store.games.get(game_id)
-        if game is not None:
-            count = sum(1 for (gid, _) in self._store.game_players if gid == game_id)
-            self._store.games[game_id] = replace(game, player_count=count)
+    def order_by(self, field_path: str, direction: str = Query.ASCENDING) -> "FakeQuery":
+        return FakeQuery(
+            self._client,
+            self._collection_name,
+            filters=self._filters,
+            order_bys=[*self._order_bys, (field_path, direction)],
+            limit_val=self._limit_val,
+        )
 
-    async def remove_player(self, game_id: str, user_id: str) -> None:
-        self._store.game_players.pop((game_id, user_id), None)
-        game = self._store.games.get(game_id)
-        if game is not None:
-            count = sum(1 for (gid, _) in self._store.game_players if gid == game_id)
-            self._store.games[game_id] = replace(game, player_count=count)
+    def limit(self, count: int) -> "FakeQuery":
+        return FakeQuery(
+            self._client,
+            self._collection_name,
+            filters=self._filters,
+            order_bys=self._order_bys,
+            limit_val=count,
+        )
 
-    async def update_player_result(
-        self,
-        game_id: str,
-        user_id: str,
-        *,
-        score: int | None = None,
-        eliminated: bool | None = None,
-        outcome: str | None = None,
-        rewarded: bool | None = None,
+    def _matched_items(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._client._lock:
+            coll = self._client._collections.get(self._collection_name, {})
+            items: list[tuple[str, dict[str, Any]]] = []
+            for doc_id, data in coll.items():
+                if all(_matches_filter(data, fp, op, val) for fp, op, val in self._filters):
+                    items.append((doc_id, copy.deepcopy(data)))
+
+        for field_path, direction in reversed(self._order_bys):
+            reverse = direction == Query.DESCENDING
+            items.sort(key=lambda pair: pair[1].get(field_path), reverse=reverse)
+
+        if self._limit_val is not None:
+            items = items[: self._limit_val]
+        return items
+
+    def stream(self, transaction: Any = None, **_: Any) -> list[FakeDocumentSnapshot]:
+        _ = transaction
+        return [
+            FakeDocumentSnapshot(
+                doc_id,
+                data,
+                FakeDocumentReference(self._client, self._collection_name, doc_id),
+            )
+            for doc_id, data in self._matched_items()
+        ]
+
+    def count(self, alias: str | None = None) -> FakeAggregationQuery:
+        return FakeAggregationQuery(len(self._matched_items()), alias=alias or "field_0")
+
+    def sum(self, field_ref: str, alias: str | None = None) -> FakeAggregationQuery:
+        total = sum(int(data.get(field_ref, 0) or 0) for _id, data in self._matched_items())
+        return FakeAggregationQuery(total, alias=alias or "field_0")
+
+
+class FakeCollectionReference(FakeQuery):
+    """In-memory collection supporting `.document(id)` and query chaining."""
+
+    def document(self, document_id: str | None = None) -> FakeDocumentReference:
+        doc_id = document_id or uuid.uuid4().hex[:20]
+        return FakeDocumentReference(self._client, self._collection_name, doc_id)
+
+
+class FakeWriteBatch:
+    """In-memory batched write supporting `.set(..., merge=...)` and `.commit()`."""
+
+    def __init__(self, client: "FakeFirestoreClient") -> None:
+        self._client = client
+        self._ops: list[tuple[FakeDocumentReference, dict[str, Any], bool]] = []
+
+    def set(
+        self, reference: FakeDocumentReference, document_data: dict[str, Any], merge: bool = False
     ) -> None:
-        key = (game_id, user_id)
-        existing = self._store.game_players.get(key)
-        if existing is None:
-            return
-        self._store.game_players[key] = replace(
-            existing,
-            score=score if score is not None else existing.score,
-            eliminated=eliminated if eliminated is not None else existing.eliminated,
-            outcome=outcome if outcome is not None else existing.outcome,
-            rewarded=rewarded if rewarded is not None else existing.rewarded,
-        )
+        self._ops.append((reference, copy.deepcopy(document_data), merge))
 
-    async def finish_game(
-        self,
-        game_id: str,
-        *,
-        status: str,
-        winner_id: str | None = None,
-        winner_username: str | None = None,
-        reward_amount: int = 0,
-        player_count: int | None = None,
+    def commit(self) -> list[Any]:
+        with self._client._lock:
+            for ref, data, merge in self._ops:
+                ref.set(data, merge=merge)
+            self._ops.clear()
+        return []
+
+
+class FakeTransaction:
+    """
+    Compatible with `@firebase_admin.firestore.transactional` retry/commit protocol.
+
+    Enforces Firestore read-before-write rules, atomic commits, `AlreadyExists`
+    on `create()`, and configurable `Aborted` retries for contention testing.
+    """
+
+    def __init__(self, client: "FakeFirestoreClient", max_attempts: int = 5) -> None:
+        self._client = client
+        self._max_attempts = max_attempts
+        self._read_only = False
+        self._id: bytes | None = None
+        self._in_progress = False
+        self._read_versions: dict[tuple[str, str], Any] = {}
+        self._staged_ops: list[tuple[str, FakeDocumentReference, Any]] = []
+        self._wrote_in_attempt = False
+
+    def _clean_up(self) -> None:
+        self._in_progress = False
+        self._id = None
+        self._read_versions.clear()
+        self._staged_ops.clear()
+        self._wrote_in_attempt = False
+
+    def _begin(self, retry_id: bytes | None = None) -> None:
+        _ = retry_id
+        self._id = uuid.uuid4().bytes
+        self._in_progress = True
+
+    def _read(self, ref: FakeDocumentReference) -> FakeDocumentSnapshot:
+        if self._wrote_in_attempt:
+            raise ValueError("Firestore transactions require all reads to execute before writes.")
+        key = (ref._collection_name, ref.id)
+        with self._client._lock:
+            coll = self._client._collections.get(ref._collection_name, {})
+            data = coll.get(ref.id)
+            snap = FakeDocumentSnapshot(ref.id, data, ref)
+            self._read_versions[key] = copy.deepcopy(data)
+            return snap
+
+    def create(self, reference: FakeDocumentReference, document_data: dict[str, Any]) -> None:
+        self._wrote_in_attempt = True
+        self._staged_ops.append(("create", reference, copy.deepcopy(document_data)))
+
+    def set(
+        self, reference: FakeDocumentReference, document_data: dict[str, Any], merge: bool = False
     ) -> None:
-        game = self._store.games.get(game_id)
-        if game is None:
-            return
-        self._store.games[game_id] = replace(
-            game,
-            status=status,
-            winner_id=winner_id,
-            winner_username=winner_username,
-            reward_amount=reward_amount,
-            player_count=player_count if player_count is not None else game.player_count,
-            ended_at=_utcnow(),
-        )
+        self._wrote_in_attempt = True
+        self._staged_ops.append(("set", reference, (copy.deepcopy(document_data), merge)))
 
-    async def get_global_stats(self) -> dict[str, int]:
-        return {
-            "total_players": len(self._store.players),
-            "completed_games": sum(
-                1 for g in self._store.games.values() if g.status == "completed"
-            ),
-            "total_coins": sum(p.coins for p in self._store.players.values()),
-        }
+    def update(self, reference: FakeDocumentReference, field_updates: dict[str, Any], **_: Any) -> None:
+        self._wrote_in_attempt = True
+        self._staged_ops.append(("update", reference, copy.deepcopy(field_updates)))
 
+    def delete(self, reference: FakeDocumentReference, **_: Any) -> None:
+        self._wrote_in_attempt = True
+        self._staged_ops.append(("delete", reference, None))
 
-class FakeModerationLogRepository:
-    def __init__(self, store: InMemoryStore) -> None:
-        self._store = store
+    def _commit(self) -> list[Any]:
+        if self._client.aborts_remaining > 0:
+            self._client.aborts_remaining -= 1
+            raise Aborted("Simulated Firestore optimistic concurrency contention")
 
-    async def log_action(
-        self,
-        *,
-        target_user_id: str,
-        target_username: str,
-        moderator_id: str,
-        action: str,
-        duration_seconds: int | None = None,
-        reason: str | None = None,
-        success: bool = True,
-        error_message: str | None = None,
-    ) -> ModerationLogRecord:
-        rec = ModerationLogRecord(
-            id=self._store.next_id(),
-            target_user_id=target_user_id,
-            target_username=target_username,
-            moderator_id=moderator_id,
-            action=action,
-            duration_seconds=duration_seconds,
-            reason=reason,
-            success=success,
-            error_message=error_message,
-            created_at=_utcnow(),
-        )
-        self._store.mod_logs.append(rec)
-        return rec
+        with self._client._lock:
+            # Verify optimistic concurrency: read documents must not have changed externally.
+            for (coll_name, doc_id), expected_data in self._read_versions.items():
+                current_data = self._client._collections.get(coll_name, {}).get(doc_id)
+                if current_data != expected_data:
+                    raise Aborted(f"Concurrent modification detected on {coll_name}/{doc_id}")
+
+            # Stage onto snapshot copy first so failures remain atomic.
+            for op, ref, payload in self._staged_ops:
+                coll = self._client._collections.setdefault(ref._collection_name, {})
+                if op == "create":
+                    if ref.id in coll:
+                        raise AlreadyExists(f"Document already exists: {ref.path}")
+                    coll[ref.id] = payload
+                elif op == "set":
+                    data, merge = payload
+                    if merge and ref.id in coll:
+                        merged = copy.deepcopy(coll[ref.id])
+                        merged.update(data)
+                        coll[ref.id] = merged
+                    else:
+                        coll[ref.id] = data
+                elif op == "update":
+                    if ref.id not in coll:
+                        raise NotFound(f"Document not found for update: {ref.path}")
+                    coll[ref.id].update(payload)
+                elif op == "delete":
+                    coll.pop(ref.id, None)
+
+        self._clean_up()
+        return []
+
+    def _rollback(self) -> None:
+        self._clean_up()
 
 
-class FakeSettingsRepository:
-    def __init__(self, store: InMemoryStore) -> None:
-        self._store = store
+class FakeFirestoreClient:
+    """Thread-safe stateful in-memory Cloud Firestore client for unit & concurrency testing."""
 
-    async def get_setting(self, key: str, default: str | None = None) -> str | None:
-        rec = self._store.settings.get(key)
-        return rec.value if rec is not None else default
+    def __init__(self) -> None:
+        self._collections: dict[str, dict[str, dict[str, Any]]] = {}
+        self._lock = threading.RLock()
+        self.closed = False
+        self.aborts_remaining = 0
 
-    async def set_setting(
-        self, key: str, value: str, *, updated_by: str | None = None
-    ) -> BotSettingRecord:
-        rec = BotSettingRecord(
-            key=key,
-            value=value,
-            updated_by=updated_by,
-            updated_at=_utcnow(),
-        )
-        self._store.settings[key] = rec
-        return rec
+    def collection(self, *collection_path: str) -> FakeCollectionReference:
+        path = "/".join(collection_path)
+        return FakeCollectionReference(self, path)
+
+    def document(self, *document_path: str) -> FakeDocumentReference:
+        joined = "/".join(document_path)
+        parts = joined.split("/")
+        return FakeDocumentReference(self, "/".join(parts[:-1]), parts[-1])
+
+    def transaction(self, max_attempts: int = 5, read_only: bool = False) -> FakeTransaction:
+        tx = FakeTransaction(self, max_attempts=max_attempts)
+        tx._read_only = read_only
+        return tx
+
+    def batch(self) -> FakeWriteBatch:
+        return FakeWriteBatch(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FirestoreStoreView:
+    """
+    Read-only inspection helper reading live records straight out of FakeFirestoreClient.
+
+    Allows existing domain test suites (`store.players`, `store.transactions`, etc.) to
+    assert directly against real Firestore document storage.
+    """
+
+    def __init__(self, client: FakeFirestoreClient, prefix: str = "") -> None:
+        self._client = client
+        self._prefix = prefix
+
+    def _coll(self, name: str) -> dict[str, dict[str, Any]]:
+        return self._client._collections.get(f"{self._prefix}{name}", {})
+
+    @property
+    def players(self) -> dict[str, PlayerRecord]:
+        res: dict[str, PlayerRecord] = {}
+        for doc_id, data in self._coll("players").items():
+            uid = str(data.get("user_id") or doc_id)
+            coins = int(data.get("coins", 0))
+            gp = int(data.get("games_played", 0))
+            wins = int(data.get("wins", 0))
+            res[uid] = PlayerRecord(
+                user_id=uid,
+                username=str(data.get("username", uid)),
+                coins=coins,
+                games_played=gp,
+                wins=wins,
+                losses=int(data.get("losses", 0)),
+                challenges_completed=int(data.get("challenges_completed", 0)),
+                rank=str(data.get("rank") or compute_rank(wins=wins, games_played=gp, coins=coins)),
+                registered_at=data["registered_at"],
+                last_activity=data["last_activity"],
+            )
+        return res
+
+    @property
+    def moderators(self) -> dict[str, ModeratorRecord]:
+        res: dict[str, ModeratorRecord] = {}
+        for doc_id, data in self._coll("moderators").items():
+            uid = str(data.get("user_id") or doc_id)
+            res[uid] = ModeratorRecord(
+                id=data.get("id") or doc_id,
+                user_id=uid,
+                username=str(data.get("username", "")),
+                appointed_by=str(data.get("appointed_by", "")),
+                appointed_at=data["appointed_at"],
+            )
+        return res
+
+    @property
+    def transactions(self) -> list[TransactionRecord]:
+        items: list[TransactionRecord] = []
+        for doc_id, data in self._coll("transactions").items():
+            items.append(
+                TransactionRecord(
+                    id=data.get("id") or doc_id,
+                    user_id=str(data["user_id"]),
+                    amount=int(data["amount"]),
+                    balance_after=int(data["balance_after"]),
+                    tx_type=str(data["tx_type"]),
+                    reason=str(data.get("reason", "")),
+                    reference_id=data.get("reference_id"),
+                    actor_id=data.get("actor_id"),
+                    created_at=data["created_at"],
+                )
+            )
+        items.sort(key=lambda t: t.created_at)
+        return items
+
+    @property
+    def games(self) -> dict[str, GameHistoryRecord]:
+        res: dict[str, GameHistoryRecord] = {}
+        for doc_id, data in self._coll("game_history").items():
+            gid = str(data.get("game_id") or doc_id)
+            res[gid] = GameHistoryRecord(
+                id=data.get("id") or doc_id,
+                game_id=gid,
+                game_type=str(data["game_type"]),
+                status=str(data["status"]),
+                started_by=str(data["started_by"]),
+                winner_id=data.get("winner_id"),
+                winner_username=data.get("winner_username"),
+                reward_amount=int(data.get("reward_amount", 0)),
+                player_count=int(data.get("player_count", 0)),
+                metadata=dict(data.get("metadata") or {}),
+                started_at=data.get("started_at"),
+                ended_at=data.get("ended_at"),
+            )
+        return res
+
+    @property
+    def mod_logs(self) -> list[ModerationLogRecord]:
+        items: list[ModerationLogRecord] = []
+        for doc_id, data in self._coll("moderation_logs").items():
+            items.append(
+                ModerationLogRecord(
+                    id=data.get("id") or doc_id,
+                    target_user_id=str(data["target_user_id"]),
+                    target_username=str(data["target_username"]),
+                    moderator_id=str(data["moderator_id"]),
+                    action=str(data["action"]),
+                    duration_seconds=data.get("duration_seconds"),
+                    reason=data.get("reason"),
+                    success=bool(data.get("success", True)),
+                    error_message=data.get("error_message"),
+                    created_at=data["created_at"],
+                )
+            )
+        return items
+
+    @property
+    def settings(self) -> dict[str, BotSettingRecord]:
+        res: dict[str, BotSettingRecord] = {}
+        for doc_id, data in self._coll("bot_settings").items():
+            key = str(data.get("key") or doc_id)
+            res[key] = BotSettingRecord(
+                key=key,
+                value=str(data.get("value", "")),
+                updated_by=data.get("updated_by"),
+                updated_at=data["updated_at"],
+            )
+        return res
+
+    @property
+    def daily_rewards(self) -> dict[str, dict[str, Any]]:
+        return copy.deepcopy(self._coll("daily_rewards"))
+
+
+InMemoryStore = FirestoreStoreView
 
 
 class FakeHighriseClient:
@@ -518,7 +569,10 @@ class FakeHighriseClient:
         self.whispers.append((user_id, message))
 
     async def get_room_users(self) -> GetRoomUsersRequest.GetRoomUsersResponse:
-        return GetRoomUsersRequest.GetRoomUsersResponse(content=list(self.room_users))
+        return GetRoomUsersRequest.GetRoomUsersResponse(
+            content=list(self.room_users),
+            rid="mock_rid",
+        )
 
     async def moderate_room(
         self, user_id: str, action: str, action_length: int | None = None
@@ -553,7 +607,7 @@ class FakeWebAPIClient:
     def __init__(self, users: list[tuple[str, str]] | None = None) -> None:
         self._users = [_WebUserBasic(user_id=uid, username=uname) for uid, uname in (users or [])]
 
-    async def get_users(self, *, username: str | None = None) -> _WebUsersResp:
+    async def get_users(self, *, username: str | None = None, **_: Any) -> _WebUsersResp:
         if username is None:
             return _WebUsersResp(users=list(self._users))
         target = username.lower()
@@ -569,13 +623,20 @@ PLAYER_TWO = User(id="player_002", username="Zana")
 BOT_USER = User(id="bot_001", username="GameBot")
 
 
+@pytest.fixture(scope="session")
+def test_service_account_dict() -> dict[str, Any]:
+    return generate_test_service_account_dict()
+
+
 @pytest.fixture
-def test_config() -> BotConfig:
+def test_config(test_service_account_dict: dict[str, Any]) -> BotConfig:
     return BotConfig(
         bot_token="secret_test_token",
         room_id="room_test_001",
         owner_id=OWNER_USER.id,
-        database_url="postgresql://user:secret@localhost:5432/testdb",
+        firebase_service_account_json=json.dumps(test_service_account_dict),
+        firebase_project_id=str(test_service_account_dict["project_id"]),
+        firestore_collection_prefix="",
         log_level="DEBUG",
         starting_coins=100,
         daily_reward_coins=100,
@@ -599,8 +660,20 @@ def test_config() -> BotConfig:
 
 
 @pytest.fixture
-def store() -> InMemoryStore:
-    return InMemoryStore()
+def firestore_client() -> FakeFirestoreClient:
+    return FakeFirestoreClient()
+
+
+@pytest.fixture
+def db_manager(test_config: BotConfig, firestore_client: FakeFirestoreClient) -> DatabaseManager:
+    return DatabaseManager(test_config, client=firestore_client)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def store(firestore_client: FakeFirestoreClient, test_config: BotConfig) -> FirestoreStoreView:
+    return FirestoreStoreView(
+        firestore_client, prefix=test_config.firestore_collection_prefix
+    )
 
 
 @pytest.fixture
@@ -632,20 +705,11 @@ def webapi_client() -> FakeWebAPIClient:
 @pytest.fixture
 def ctx(
     test_config: BotConfig,
-    store: InMemoryStore,
+    db_manager: DatabaseManager,
     highrise_client: FakeHighriseClient,
     webapi_client: FakeWebAPIClient,
 ) -> AppContext:
-    app = build_app_context(
-        test_config,
-        db=None,
-        player_repo=FakePlayerRepository(store, starting_coins=test_config.starting_coins),
-        moderator_repo=FakeModeratorRepository(store),
-        economy_repo=FakeEconomyRepository(store),
-        game_repo=FakeGameRepository(store),
-        mod_log_repo=FakeModerationLogRepository(store),
-        settings_repo=FakeSettingsRepository(store),
-    )
+    app = build_app_context(test_config, db_manager)
     app.bind_runtime(
         highrise_client=highrise_client,
         webapi_client=webapi_client,

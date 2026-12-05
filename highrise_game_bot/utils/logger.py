@@ -11,11 +11,18 @@ from pathlib import Path
 
 
 class SecretRedactingFilter(logging.Filter):
-    """Mask tokens, passwords, and connection strings before emitting log records."""
+    """Mask tokens, private keys, and Firebase credentials before emitting log records."""
 
-    _URL_PW_RE = re.compile(r"(postgres(?:ql)?://[^:\s/]+:)([^@\s]+)(@)", re.IGNORECASE)
+    _PEM_RE = re.compile(
+        r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+        re.DOTALL,
+    )
+    _JSON_SECRET_FIELD_RE = re.compile(
+        r'("(?:private_key|private_key_id)"\s*:\s*")([^"]+)(")',
+        re.IGNORECASE,
+    )
     _TOKEN_KV_RE = re.compile(
-        r"((?:token|api[_-]?token|password|secret|database_url)\s*[=:]\s*)([^\s,;]+)",
+        r"((?:token|api[_-]?token|password|secret|firebase_service_account_json|private_key)\s*[=:]\s*)([^\s,;]+)",
         re.IGNORECASE,
     )
 
@@ -24,7 +31,8 @@ class SecretRedactingFilter(logging.Filter):
         self._secrets = tuple(s for s in extra_secrets if s and len(s) >= 6)
 
     def _redact(self, text: str) -> str:
-        masked = self._URL_PW_RE.sub(r"\1****\3", text)
+        masked = self._PEM_RE.sub("-----BEGIN PRIVATE KEY-----\n****\n-----END PRIVATE KEY-----", text)
+        masked = self._JSON_SECRET_FIELD_RE.sub(r"\1****\3", masked)
         masked = self._TOKEN_KV_RE.sub(r"\1****", masked)
         for secret in self._secrets:
             if secret in masked:
@@ -32,18 +40,24 @@ class SecretRedactingFilter(logging.Filter):
         return masked
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.args:
+            try:
+                rendered = record.getMessage()
+                record.msg = self._redact(rendered)
+                record.args = None
+                return True
+            except Exception:
+                if isinstance(record.args, tuple):
+                    record.args = tuple(
+                        self._redact(a) if isinstance(a, str) else a for a in record.args
+                    )
+                elif isinstance(record.args, dict):
+                    record.args = {
+                        k: self._redact(v) if isinstance(v, str) else v
+                        for k, v in record.args.items()
+                    }
         if isinstance(record.msg, str):
             record.msg = self._redact(record.msg)
-        if record.args:
-            if isinstance(record.args, tuple):
-                record.args = tuple(
-                    self._redact(a) if isinstance(a, str) else a for a in record.args
-                )
-            elif isinstance(record.args, dict):
-                record.args = {
-                    k: self._redact(v) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
         return True
 
 
@@ -68,7 +82,7 @@ def setup_logging(
 
     env_secrets = (
         os.getenv("HIGHRISE_BOT_TOKEN", ""),
-        os.getenv("DATABASE_URL", ""),
+        os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", ""),
     )
     redactor = SecretRedactingFilter(extra_secrets=(*secrets, *env_secrets))
 
@@ -98,11 +112,13 @@ def setup_logging(
     # Silence verbose third-party loggers slightly unless DEBUG is requested.
     if numeric_level > logging.DEBUG:
         logging.getLogger("aiohttp").setLevel(logging.WARNING)
-        logging.getLogger("asyncpg").setLevel(logging.WARNING)
+        logging.getLogger("urllib3").setLevel(logging.WARNING)
+        logging.getLogger("google.auth").setLevel(logging.WARNING)
+        logging.getLogger("grpc").setLevel(logging.WARNING)
 
     return logging.getLogger("highrise_game_bot")
 
 
 def get_logger(name: str) -> logging.Logger:
-    """Return a module-scoped logger."""
+    """Return a named module logger."""
     return logging.getLogger(name)

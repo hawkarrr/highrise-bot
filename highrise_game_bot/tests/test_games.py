@@ -60,7 +60,7 @@ async def test_quiz_gameplay_scoring_and_winner_reward(
     game = ctx.game_manager.active_game
     assert isinstance(game, QuizGame)
     assert game.state == GameState.ACTIVE
-    assert any("Quiz Question 1/" in msg for msg in highrise_client.chat_messages)
+    assert any("[Quiz Q1/" in msg for msg in highrise_client.chat_messages)
 
     # First question: PLAYER_ONE answers correctly, PLAYER_TWO answers wrong
     q1 = game._questions[game._current_index]
@@ -133,7 +133,9 @@ async def test_elimination_minimum_players_and_survivor_win(
 
 @pytest.mark.asyncio
 async def test_truth_dare_non_repeating_and_player_challenges(
-    ctx: AppContext, store: InMemoryStore
+    ctx: AppContext,
+    highrise_client: FakeHighriseClient,
+    store: InMemoryStore,
 ) -> None:
     # Standalone truth/dare draws do not repeat on consecutive draws
     drawn_truths = {ctx.game_manager.draw_truth() for _ in range(10)}
@@ -158,6 +160,7 @@ async def test_truth_dare_non_repeating_and_player_challenges(
         user=OWNER_USER, raw_message=f"complete {PLAYER_ONE.username}"
     )
     assert comp is not None
-    assert "completed" in comp.lower()
+    assert "verified" in comp.lower() or "completed" in comp.lower()
+    assert any("challenge completed by" in msg.lower() for msg in highrise_client.chat_messages)
     assert store.players[PLAYER_ONE.id].challenges_completed == 1
     assert store.players[PLAYER_ONE.id].coins == 100 + ctx.config.challenge_reward_coins

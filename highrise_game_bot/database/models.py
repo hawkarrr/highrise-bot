@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
+RecordId = str | int
+
 
 def compute_rank(*, wins: int, games_played: int, coins: int) -> str:
     """Compute a deterministic player rank from verified stats."""
@@ -39,7 +41,7 @@ class PlayerRecord:
 
 @dataclass(frozen=True)
 class ModeratorRecord:
-    id: int
+    id: RecordId
     user_id: str
     username: str
     appointed_by: str
@@ -48,7 +50,7 @@ class ModeratorRecord:
 
 @dataclass(frozen=True)
 class TransactionRecord:
-    id: int
+    id: RecordId
     user_id: str
     amount: int
     balance_after: int
@@ -61,7 +63,7 @@ class TransactionRecord:
 
 @dataclass(frozen=True)
 class GameHistoryRecord:
-    id: int
+    id: RecordId
     game_id: str
     game_type: str
     status: str
@@ -77,7 +79,7 @@ class GameHistoryRecord:
 
 @dataclass(frozen=True)
 class GamePlayerRecord:
-    id: int
+    id: RecordId
     game_id: str
     user_id: str
     username: str
@@ -90,7 +92,7 @@ class GamePlayerRecord:
 
 @dataclass(frozen=True)
 class ModerationLogRecord:
-    id: int
+    id: RecordId
     target_user_id: str
     target_username: str
     moderator_id: str
@@ -112,7 +114,7 @@ class BotSettingRecord:
 
 @dataclass(frozen=True)
 class DailyRewardRecord:
-    id: int
+    id: RecordId
     user_id: str
     claim_date: date
     amount: int

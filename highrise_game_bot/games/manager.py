@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import uuid
 from abc import ABC, abstractmethod
 from enum import Enum
@@ -104,7 +105,13 @@ class GameManager:
         """Track scheduled game tasks so stop/shutdown cleanly cancels them."""
         task = asyncio.create_task(self._run_guarded(coro))
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._background_tasks.discard(done_task)
+            if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+                coro.close()
+
+        task.add_done_callback(_on_done)
         return task
 
     async def _run_guarded(self, coro: Awaitable[Any]) -> None:

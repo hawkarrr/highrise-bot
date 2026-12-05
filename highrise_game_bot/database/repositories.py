@@ -1,12 +1,15 @@
-"""PostgreSQL repositories using parameterized queries and atomic transactions."""
+"""Cloud Firestore repositories using atomic Firestore transactions."""
 
 from __future__ import annotations
 
-import json
-from datetime import date
+import hashlib
+import uuid
+from datetime import date, datetime, timezone
 from typing import Any
 
-import asyncpg
+from firebase_admin import firestore
+from google.api_core.exceptions import AlreadyExists
+from google.cloud.firestore_v1 import DocumentSnapshot, FieldFilter, Query, Transaction
 
 from database.db import DatabaseManager
 from database.models import (
@@ -33,109 +36,222 @@ class DuplicateRewardError(Exception):
     """Raised when a reward transaction with the same reference_id already exists."""
 
 
-def _row_to_player(row: asyncpg.Record) -> PlayerRecord:
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _to_datetime(value: Any, *, fallback: datetime | None = None) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        parsed = datetime.fromisoformat(value.strip())
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    if fallback is not None:
+        return fallback
+    return _utc_now()
+
+
+def _to_date(value: Any) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).date()
+    return date.fromisoformat(str(value).strip()[:10])
+
+
+def _safe_doc_id(raw: str) -> str:
+    cleaned = raw.strip().replace("/", "_")
+    if not cleaned or cleaned in {".", ".."} or cleaned.startswith("__"):
+        return f"id_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
+    if len(cleaned.encode("utf-8")) > 400:
+        return f"id_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
+    return cleaned
+
+
+def _ref_tx_doc_id(user_id: str, tx_type: str, reference_id: str) -> str:
+    digest = hashlib.sha256(f"{user_id}|{tx_type}|{reference_id}".encode("utf-8")).hexdigest()[:40]
+    return f"ref_{digest}"
+
+
+def _daily_doc_id(user_id: str, claim_date: date) -> str:
+    digest = hashlib.sha256(f"{user_id}|{claim_date.isoformat()}".encode("utf-8")).hexdigest()[:32]
+    return f"daily_{digest}"
+
+
+def _game_player_doc_id(game_id: str, user_id: str) -> str:
+    digest = hashlib.sha256(f"{game_id}|{user_id}".encode("utf-8")).hexdigest()[:32]
+    return f"gp_{digest}"
+
+
+def _extract_agg_int(results: Any, default: int = 0) -> int:
+    if not results:
+        return default
+    first = results[0]
+    if isinstance(first, (list, tuple)):
+        if not first:
+            return default
+        first = first[0]
+    val = getattr(first, "value", None)
+    return int(val) if val is not None else default
+
+
+def _snap_to_player(snap: DocumentSnapshot) -> PlayerRecord:
+    data = snap.to_dict() or {}
+    now = _utc_now()
+    user_id = str(data.get("user_id") or snap.id)
+    coins = int(data.get("coins", 0))
+    games_played = int(data.get("games_played", 0))
+    wins = int(data.get("wins", 0))
     return PlayerRecord(
-        user_id=row["user_id"],
-        username=row["username"],
-        coins=int(row["coins"]),
-        games_played=int(row["games_played"]),
-        wins=int(row["wins"]),
-        losses=int(row["losses"]),
-        challenges_completed=int(row["challenges_completed"]),
-        rank=row["rank"],
-        registered_at=row["registered_at"],
-        last_activity=row["last_activity"],
+        user_id=user_id,
+        username=str(data.get("username", user_id)),
+        coins=coins,
+        games_played=games_played,
+        wins=wins,
+        losses=int(data.get("losses", 0)),
+        challenges_completed=int(data.get("challenges_completed", 0)),
+        rank=str(
+            data.get("rank")
+            or compute_rank(wins=wins, games_played=games_played, coins=coins)
+        ),
+        registered_at=_to_datetime(data.get("registered_at"), fallback=now),
+        last_activity=_to_datetime(data.get("last_activity"), fallback=now),
     )
 
 
 class PlayerRepository:
-    """CRUD and stat updates for the `players` table."""
+    """CRUD and stat updates for the Firestore `players` collection."""
 
     def __init__(self, db: DatabaseManager, starting_coins: int = 100) -> None:
         self._db = db
         self._starting_coins = starting_coins
 
     async def ensure_player(self, user_id: str, username: str) -> PlayerRecord:
-        """Create a new player with starting coins or refresh username & activity."""
-        async with self._db.transaction() as conn:
-            existing = await conn.fetchrow(
-                "SELECT * FROM players WHERE user_id = $1 FOR UPDATE;",
-                user_id,
-            )
-            if existing is None:
-                rank = compute_rank(wins=0, games_played=0, coins=self._starting_coins)
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO players (user_id, username, coins, rank)
-                    VALUES ($1, $2, $3, $4)
-                    RETURNING *;
-                    """,
-                    user_id,
-                    username,
-                    self._starting_coins,
-                    rank,
-                )
-                await conn.execute(
-                    """
-                    INSERT INTO transactions (user_id, amount, balance_after, tx_type, reason, reference_id, actor_id)
-                    VALUES ($1, $2, $3, 'starting_balance', 'Initial player registration', $4, $1)
-                    ON CONFLICT DO NOTHING;
-                    """,
-                    user_id,
-                    self._starting_coins,
-                    self._starting_coins,
-                    f"init:{user_id}",
-                )
-                return _row_to_player(row)
+        """Create a new player with starting coins or refresh username & activity atomically."""
+        players_coll = self._db.collection("players")
+        tx_coll = self._db.collection("transactions")
+        player_ref = players_coll.document(_safe_doc_id(user_id))
+        init_ref_id = f"init:{user_id}"
+        init_tx_ref = tx_coll.document(_ref_tx_doc_id(user_id, "starting_balance", init_ref_id))
 
+        def _tx_ensure(tx: Transaction) -> PlayerRecord:
+            now = _utc_now()
+            player_snap = player_ref.get(transaction=tx)
+            if not player_snap.exists:
+                init_tx_snap = init_tx_ref.get(transaction=tx)
+                rank = compute_rank(wins=0, games_played=0, coins=self._starting_coins)
+                player_payload = {
+                    "user_id": user_id,
+                    "username": username,
+                    "username_lower": username.strip().lower(),
+                    "coins": self._starting_coins,
+                    "games_played": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "challenges_completed": 0,
+                    "rank": rank,
+                    "registered_at": now,
+                    "last_activity": now,
+                }
+                tx.create(player_ref, player_payload)
+                if not init_tx_snap.exists:
+                    tx.create(
+                        init_tx_ref,
+                        {
+                            "id": init_tx_ref.id,
+                            "user_id": user_id,
+                            "amount": self._starting_coins,
+                            "balance_after": self._starting_coins,
+                            "tx_type": "starting_balance",
+                            "reason": "Initial player registration",
+                            "reference_id": init_ref_id,
+                            "actor_id": user_id,
+                            "created_at": now,
+                        },
+                    )
+                return PlayerRecord(
+                    user_id=user_id,
+                    username=username,
+                    coins=self._starting_coins,
+                    games_played=0,
+                    wins=0,
+                    losses=0,
+                    challenges_completed=0,
+                    rank=rank,
+                    registered_at=now,
+                    last_activity=now,
+                )
+
+            existing = _snap_to_player(player_snap)
             rank = compute_rank(
-                wins=int(existing["wins"]),
-                games_played=int(existing["games_played"]),
-                coins=int(existing["coins"]),
+                wins=existing.wins,
+                games_played=existing.games_played,
+                coins=existing.coins,
             )
-            row = await conn.fetchrow(
-                """
-                UPDATE players
-                SET username = $2,
-                    rank = $3,
-                    last_activity = NOW()
-                WHERE user_id = $1
-                RETURNING *;
-                """,
-                user_id,
-                username,
-                rank,
+            tx.update(
+                player_ref,
+                {
+                    "username": username,
+                    "username_lower": username.strip().lower(),
+                    "rank": rank,
+                    "last_activity": now,
+                },
             )
-            return _row_to_player(row)
+            return PlayerRecord(
+                user_id=existing.user_id,
+                username=username,
+                coins=existing.coins,
+                games_played=existing.games_played,
+                wins=existing.wins,
+                losses=existing.losses,
+                challenges_completed=existing.challenges_completed,
+                rank=rank,
+                registered_at=existing.registered_at,
+                last_activity=now,
+            )
+
+        return await self._db.run_transaction(_tx_ensure)
 
     async def get_by_id(self, user_id: str) -> PlayerRecord | None:
-        async with self._db.acquire() as conn:
-            row = await conn.fetchrow("SELECT * FROM players WHERE user_id = $1;", user_id)
-            return _row_to_player(row) if row else None
+        player_ref = self._db.collection("players").document(_safe_doc_id(user_id))
+        snap = await self._db.run_sync(player_ref.get)
+        return _snap_to_player(snap) if snap.exists else None
 
     async def find_by_username(self, username: str) -> list[PlayerRecord]:
-        async with self._db.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM players WHERE LOWER(username) = LOWER($1) ORDER BY last_activity DESC;",
-                username.strip(),
-            )
-            return [_row_to_player(r) for r in rows]
+        target_lower = username.strip().lower()
+        if not target_lower:
+            return []
+        query = self._db.collection("players").where(
+            filter=FieldFilter("username_lower", "==", target_lower)
+        )
+        snaps = await self._db.run_sync(lambda: list(query.stream()))
+        records = [_snap_to_player(s) for s in snaps if s.exists]
+        records.sort(key=lambda p: p.last_activity, reverse=True)
+        return records
 
     async def get_top_richest(self, limit: int = 10) -> list[PlayerRecord]:
-        async with self._db.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM players ORDER BY coins DESC, wins DESC, registered_at ASC LIMIT $1;",
-                limit,
-            )
-            return [_row_to_player(r) for r in rows]
+        fetch_limit = max(limit, 50)
+        query = (
+            self._db.collection("players")
+            .order_by("coins", direction=Query.DESCENDING)
+            .limit(fetch_limit)
+        )
+        snaps = await self._db.run_sync(lambda: list(query.stream()))
+        records = [_snap_to_player(s) for s in snaps if s.exists]
+        records.sort(key=lambda p: (-p.coins, -p.wins, p.registered_at))
+        return records[:limit]
 
     async def get_top_winners(self, limit: int = 10) -> list[PlayerRecord]:
-        async with self._db.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM players ORDER BY wins DESC, coins DESC, registered_at ASC LIMIT $1;",
-                limit,
-            )
-            return [_row_to_player(r) for r in rows]
+        fetch_limit = max(limit, 50)
+        query = (
+            self._db.collection("players")
+            .order_by("wins", direction=Query.DESCENDING)
+            .limit(fetch_limit)
+        )
+        snaps = await self._db.run_sync(lambda: list(query.stream()))
+        records = [_snap_to_player(s) for s in snaps if s.exists]
+        records.sort(key=lambda p: (-p.wins, -p.coins, p.registered_at))
+        return records[:limit]
 
     async def record_game_outcome(
         self,
@@ -145,57 +261,60 @@ class PlayerRepository:
         lost: bool = False,
         challenge_completed: bool = False,
     ) -> PlayerRecord | None:
-        async with self._db.transaction() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM players WHERE user_id = $1 FOR UPDATE;",
-                user_id,
-            )
-            if row is None:
+        player_ref = self._db.collection("players").document(_safe_doc_id(user_id))
+
+        def _tx_record(tx: Transaction) -> PlayerRecord | None:
+            snap = player_ref.get(transaction=tx)
+            if not snap.exists:
                 return None
-            new_games = int(row["games_played"]) + (1 if (won or lost) else 0)
-            new_wins = int(row["wins"]) + (1 if won else 0)
-            new_losses = int(row["losses"]) + (1 if lost else 0)
-            new_challenges = int(row["challenges_completed"]) + (1 if challenge_completed else 0)
+            existing = _snap_to_player(snap)
+            now = _utc_now()
+            new_games = existing.games_played + (1 if (won or lost) else 0)
+            new_wins = existing.wins + (1 if won else 0)
+            new_losses = existing.losses + (1 if lost else 0)
+            new_challenges = existing.challenges_completed + (1 if challenge_completed else 0)
             new_rank = compute_rank(
                 wins=new_wins,
                 games_played=new_games,
-                coins=int(row["coins"]),
+                coins=existing.coins,
             )
-            updated = await conn.fetchrow(
-                """
-                UPDATE players
-                SET games_played = $2,
-                    wins = $3,
-                    losses = $4,
-                    challenges_completed = $5,
-                    rank = $6,
-                    last_activity = NOW()
-                WHERE user_id = $1
-                RETURNING *;
-                """,
-                user_id,
-                new_games,
-                new_wins,
-                new_losses,
-                new_challenges,
-                new_rank,
+            tx.update(
+                player_ref,
+                {
+                    "games_played": new_games,
+                    "wins": new_wins,
+                    "losses": new_losses,
+                    "challenges_completed": new_challenges,
+                    "rank": new_rank,
+                    "last_activity": now,
+                },
             )
-            return _row_to_player(updated)
+            return PlayerRecord(
+                user_id=existing.user_id,
+                username=existing.username,
+                coins=existing.coins,
+                games_played=new_games,
+                wins=new_wins,
+                losses=new_losses,
+                challenges_completed=new_challenges,
+                rank=new_rank,
+                registered_at=existing.registered_at,
+                last_activity=now,
+            )
+
+        return await self._db.run_transaction(_tx_record)
 
 
 class ModeratorRepository:
-    """Persistent storage for bot moderators keyed by permanent user_id."""
+    """Persistent Firestore storage for bot moderators keyed by permanent user_id."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
 
     async def is_moderator(self, user_id: str) -> bool:
-        async with self._db.acquire() as conn:
-            val = await conn.fetchval(
-                "SELECT 1 FROM moderators WHERE user_id = $1;",
-                user_id,
-            )
-            return val is not None
+        mod_ref = self._db.collection("moderators").document(_safe_doc_id(user_id))
+        snap = await self._db.run_sync(mod_ref.get)
+        return snap.exists
 
     async def add_moderator(
         self,
@@ -203,56 +322,83 @@ class ModeratorRepository:
         username: str,
         appointed_by: str,
     ) -> tuple[ModeratorRecord, bool]:
-        """Insert a moderator; returns (record, created_bool)."""
-        async with self._db.transaction() as conn:
-            existing = await conn.fetchrow(
-                "SELECT * FROM moderators WHERE user_id = $1;",
-                user_id,
-            )
-            if existing is not None:
-                if existing["username"] != username:
-                    existing = await conn.fetchrow(
-                        "UPDATE moderators SET username = $2 WHERE user_id = $1 RETURNING *;",
-                        user_id,
-                        username,
-                    )
-                return self._to_record(existing), False
+        """Insert a moderator atomically; returns (record, created_bool)."""
+        mod_ref = self._db.collection("moderators").document(_safe_doc_id(user_id))
 
-            row = await conn.fetchrow(
-                """
-                INSERT INTO moderators (user_id, username, appointed_by)
-                VALUES ($1, $2, $3)
-                RETURNING *;
-                """,
-                user_id,
-                username,
-                appointed_by,
-            )
-            return self._to_record(row), True
+        def _tx_add(tx: Transaction) -> tuple[ModeratorRecord, bool]:
+            snap = mod_ref.get(transaction=tx)
+            if snap.exists:
+                existing = self._snap_to_record(snap)
+                if existing.username != username:
+                    tx.update(
+                        mod_ref,
+                        {
+                            "username": username,
+                            "username_lower": username.strip().lower(),
+                        },
+                    )
+                    existing = ModeratorRecord(
+                        id=existing.id,
+                        user_id=existing.user_id,
+                        username=username,
+                        appointed_by=existing.appointed_by,
+                        appointed_at=existing.appointed_at,
+                    )
+                return existing, False
+
+            now = _utc_now()
+            payload = {
+                "id": mod_ref.id,
+                "user_id": user_id,
+                "username": username,
+                "username_lower": username.strip().lower(),
+                "appointed_by": appointed_by,
+                "appointed_at": now,
+            }
+            tx.create(mod_ref, payload)
+            return ModeratorRecord(
+                id=mod_ref.id,
+                user_id=user_id,
+                username=username,
+                appointed_by=appointed_by,
+                appointed_at=now,
+            ), True
+
+        return await self._db.run_transaction(_tx_add)
 
     async def remove_moderator(self, user_id: str) -> bool:
-        async with self._db.transaction() as conn:
-            res = await conn.execute("DELETE FROM moderators WHERE user_id = $1;", user_id)
-            return res.endswith("1")
+        mod_ref = self._db.collection("moderators").document(_safe_doc_id(user_id))
+
+        def _tx_remove(tx: Transaction) -> bool:
+            snap = mod_ref.get(transaction=tx)
+            if not snap.exists:
+                return False
+            tx.delete(mod_ref)
+            return True
+
+        return await self._db.run_transaction(_tx_remove)
 
     async def list_moderators(self) -> list[ModeratorRecord]:
-        async with self._db.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM moderators ORDER BY appointed_at ASC;")
-            return [self._to_record(r) for r in rows]
+        query = self._db.collection("moderators").order_by(
+            "appointed_at", direction=Query.ASCENDING
+        )
+        snaps = await self._db.run_sync(lambda: list(query.stream()))
+        return [self._snap_to_record(s) for s in snaps if s.exists]
 
     @staticmethod
-    def _to_record(row: asyncpg.Record) -> ModeratorRecord:
+    def _snap_to_record(snap: DocumentSnapshot) -> ModeratorRecord:
+        data = snap.to_dict() or {}
         return ModeratorRecord(
-            id=int(row["id"]),
-            user_id=row["user_id"],
-            username=row["username"],
-            appointed_by=row["appointed_by"],
-            appointed_at=row["appointed_at"],
+            id=data.get("id") or snap.id,
+            user_id=str(data.get("user_id") or snap.id),
+            username=str(data.get("username", "")),
+            appointed_by=str(data.get("appointed_by", "")),
+            appointed_at=_to_datetime(data.get("appointed_at")),
         )
 
 
 class EconomyRepository:
-    """Atomic coin mutations, daily reward locking, and transaction ledger."""
+    """Atomic Firestore coin transactions, daily reward deduplication, and ledger."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
@@ -267,61 +413,92 @@ class EconomyRepository:
         reference_id: str | None = None,
         actor_id: str | None = None,
     ) -> tuple[PlayerRecord, TransactionRecord]:
-        """Atomically add or subtract coins with negative-balance & duplicate-reward guards."""
-        async with self._db.transaction() as conn:
-            player_row = await conn.fetchrow(
-                "SELECT * FROM players WHERE user_id = $1 FOR UPDATE;",
-                user_id,
-            )
-            if player_row is None:
+        """Atomically add or subtract coins using a Cloud Firestore transaction."""
+        player_ref = self._db.collection("players").document(_safe_doc_id(user_id))
+        tx_coll = self._db.collection("transactions")
+        if reference_id is not None:
+            tx_doc_id = _ref_tx_doc_id(user_id, tx_type, reference_id)
+        else:
+            tx_doc_id = f"tx_{uuid.uuid4().hex}"
+        tx_ref = tx_coll.document(tx_doc_id)
+
+        def _tx_apply(tx: Transaction) -> tuple[PlayerRecord, TransactionRecord]:
+            # Firestore requires all reads before any write in the transaction.
+            player_snap = player_ref.get(transaction=tx)
+            ref_snap = tx_ref.get(transaction=tx) if reference_id is not None else None
+
+            if not player_snap.exists:
                 raise LookupError(f"Player '{user_id}' not found.")
 
-            current_coins = int(player_row["coins"])
-            new_balance = current_coins + delta
-            if new_balance < 0:
-                raise InsufficientBalanceError(
-                    f"Insufficient balance: has {current_coins}, tried to deduct {abs(delta)}."
-                )
-
-            try:
-                tx_row = await conn.fetchrow(
-                    """
-                    INSERT INTO transactions (user_id, amount, balance_after, tx_type, reason, reference_id, actor_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    RETURNING *;
-                    """,
-                    user_id,
-                    delta,
-                    new_balance,
-                    tx_type,
-                    reason,
-                    reference_id,
-                    actor_id,
-                )
-            except asyncpg.UniqueViolationError as exc:
+            if ref_snap is not None and ref_snap.exists:
                 raise DuplicateRewardError(
                     f"Duplicate reward rejected for reference_id={reference_id}"
-                ) from exc
+                )
 
+            existing = _snap_to_player(player_snap)
+            new_balance = existing.coins + delta
+            if new_balance < 0:
+                raise InsufficientBalanceError(
+                    f"Insufficient balance: has {existing.coins}, tried to deduct {abs(delta)}."
+                )
+
+            now = _utc_now()
             new_rank = compute_rank(
-                wins=int(player_row["wins"]),
-                games_played=int(player_row["games_played"]),
+                wins=existing.wins,
+                games_played=existing.games_played,
                 coins=new_balance,
             )
-            updated_player = await conn.fetchrow(
-                """
-                UPDATE players
-                SET coins = $2,
-                    rank = $3,
-                    last_activity = NOW()
-                WHERE user_id = $1
-                RETURNING *;
-                """,
-                user_id,
-                new_balance,
-                new_rank,
+            tx_payload = {
+                "id": tx_doc_id,
+                "user_id": user_id,
+                "amount": delta,
+                "balance_after": new_balance,
+                "tx_type": tx_type,
+                "reason": reason,
+                "reference_id": reference_id,
+                "actor_id": actor_id,
+                "created_at": now,
+            }
+            tx.create(tx_ref, tx_payload)
+            tx.update(
+                player_ref,
+                {
+                    "coins": new_balance,
+                    "rank": new_rank,
+                    "last_activity": now,
+                },
             )
-            return _row_to_player(updated_player), self._to_tx(tx_row)
+            updated_player = PlayerRecord(
+                user_id=existing.user_id,
+                username=existing.username,
+                coins=new_balance,
+                games_played=existing.games_played,
+                wins=existing.wins,
+                losses=existing.losses,
+                challenges_completed=existing.challenges_completed,
+                rank=new_rank,
+                registered_at=existing.registered_at,
+                last_activity=now,
+            )
+            tx_record = TransactionRecord(
+                id=tx_doc_id,
+                user_id=user_id,
+                amount=delta,
+                balance_after=new_balance,
+                tx_type=tx_type,
+                reason=reason,
+                reference_id=reference_id,
+                actor_id=actor_id,
+                created_at=now,
+            )
+            return updated_player, tx_record
+
+        try:
+            return await self._db.run_transaction(_tx_apply)
+        except AlreadyExists as exc:
+            raise DuplicateRewardError(
+                f"Duplicate reward rejected for reference_id={reference_id}"
+            ) from exc
 
     async def set_balance(
         self,
@@ -334,46 +511,70 @@ class EconomyRepository:
         if new_balance < 0:
             raise ValueError("Balance cannot be negative.")
 
-        async with self._db.transaction() as conn:
-            player_row = await conn.fetchrow(
-                "SELECT * FROM players WHERE user_id = $1 FOR UPDATE;",
-                user_id,
-            )
-            if player_row is None:
+        player_ref = self._db.collection("players").document(_safe_doc_id(user_id))
+        tx_doc_id = f"tx_{uuid.uuid4().hex}"
+        tx_ref = self._db.collection("transactions").document(tx_doc_id)
+
+        def _tx_set(tx: Transaction) -> tuple[PlayerRecord, TransactionRecord]:
+            player_snap = player_ref.get(transaction=tx)
+            if not player_snap.exists:
                 raise LookupError(f"Player '{user_id}' not found.")
 
-            delta = new_balance - int(player_row["coins"])
-            tx_row = await conn.fetchrow(
-                """
-                INSERT INTO transactions (user_id, amount, balance_after, tx_type, reason, reference_id, actor_id)
-                VALUES ($1, $2, $3, 'admin_set', $4, NULL, $5)
-                RETURNING *;
-                """,
-                user_id,
-                delta,
-                new_balance,
-                reason,
-                actor_id,
-            )
+            existing = _snap_to_player(player_snap)
+            delta = new_balance - existing.coins
+            now = _utc_now()
             new_rank = compute_rank(
-                wins=int(player_row["wins"]),
-                games_played=int(player_row["games_played"]),
+                wins=existing.wins,
+                games_played=existing.games_played,
                 coins=new_balance,
             )
-            updated = await conn.fetchrow(
-                """
-                UPDATE players
-                SET coins = $2,
-                    rank = $3,
-                    last_activity = NOW()
-                WHERE user_id = $1
-                RETURNING *;
-                """,
-                user_id,
-                new_balance,
-                new_rank,
+            tx_payload = {
+                "id": tx_doc_id,
+                "user_id": user_id,
+                "amount": delta,
+                "balance_after": new_balance,
+                "tx_type": "admin_set",
+                "reason": reason,
+                "reference_id": None,
+                "actor_id": actor_id,
+                "created_at": now,
+            }
+            tx.create(tx_ref, tx_payload)
+            tx.update(
+                player_ref,
+                {
+                    "coins": new_balance,
+                    "rank": new_rank,
+                    "last_activity": now,
+                },
             )
-            return _row_to_player(updated), self._to_tx(tx_row)
+            return (
+                PlayerRecord(
+                    user_id=existing.user_id,
+                    username=existing.username,
+                    coins=new_balance,
+                    games_played=existing.games_played,
+                    wins=existing.wins,
+                    losses=existing.losses,
+                    challenges_completed=existing.challenges_completed,
+                    rank=new_rank,
+                    registered_at=existing.registered_at,
+                    last_activity=now,
+                ),
+                TransactionRecord(
+                    id=tx_doc_id,
+                    user_id=user_id,
+                    amount=delta,
+                    balance_after=new_balance,
+                    tx_type="admin_set",
+                    reason=reason,
+                    reference_id=None,
+                    actor_id=actor_id,
+                    created_at=now,
+                ),
+            )
+
+        return await self._db.run_transaction(_tx_set)
 
     async def claim_daily_reward(
         self,
@@ -381,88 +582,103 @@ class EconomyRepository:
         amount: int,
         claim_date: date,
     ) -> tuple[PlayerRecord, DailyRewardRecord]:
-        """Claim daily coins once per UTC date inside a single atomic transaction."""
+        """Claim daily coins once per UTC date inside a single Firestore transaction."""
         if amount <= 0:
             raise ValueError("Daily reward amount must be positive.")
 
-        async with self._db.transaction() as conn:
-            player_row = await conn.fetchrow(
-                "SELECT * FROM players WHERE user_id = $1 FOR UPDATE;",
-                user_id,
-            )
-            if player_row is None:
-                raise LookupError(f"Player '{user_id}' not found.")
+        player_ref = self._db.collection("players").document(_safe_doc_id(user_id))
+        daily_id = _daily_doc_id(user_id, claim_date)
+        daily_ref = self._db.collection("daily_rewards").document(daily_id)
+        ref_id = f"daily:{user_id}:{claim_date.isoformat()}"
+        tx_doc_id = _ref_tx_doc_id(user_id, "daily_reward", ref_id)
+        tx_ref = self._db.collection("transactions").document(tx_doc_id)
 
-            try:
-                daily_row = await conn.fetchrow(
-                    """
-                    INSERT INTO daily_rewards (user_id, claim_date, amount)
-                    VALUES ($1, $2, $3)
-                    RETURNING *;
-                    """,
-                    user_id,
-                    claim_date,
-                    amount,
-                )
-            except asyncpg.UniqueViolationError as exc:
+        def _tx_daily(tx: Transaction) -> tuple[PlayerRecord, DailyRewardRecord]:
+            # All reads before any writes.
+            player_snap = player_ref.get(transaction=tx)
+            daily_snap = daily_ref.get(transaction=tx)
+            tx_snap = tx_ref.get(transaction=tx)
+
+            if not player_snap.exists:
+                raise LookupError(f"Player '{user_id}' not found.")
+            if daily_snap.exists or tx_snap.exists:
                 raise DuplicateDailyClaimError(
                     f"Daily reward already claimed for {claim_date.isoformat()}."
-                ) from exc
+                )
 
-            new_balance = int(player_row["coins"]) + amount
-            await conn.execute(
-                """
-                INSERT INTO transactions (user_id, amount, balance_after, tx_type, reason, reference_id, actor_id)
-                VALUES ($1, $2, $3, 'daily_reward', 'Daily reward claim', $4, $1);
-                """,
-                user_id,
-                amount,
-                new_balance,
-                f"daily:{user_id}:{claim_date.isoformat()}",
-            )
+            existing = _snap_to_player(player_snap)
+            now = _utc_now()
+            new_balance = existing.coins + amount
             new_rank = compute_rank(
-                wins=int(player_row["wins"]),
-                games_played=int(player_row["games_played"]),
+                wins=existing.wins,
+                games_played=existing.games_played,
                 coins=new_balance,
             )
-            updated = await conn.fetchrow(
-                """
-                UPDATE players
-                SET coins = $2,
-                    rank = $3,
-                    last_activity = NOW()
-                WHERE user_id = $1
-                RETURNING *;
-                """,
-                user_id,
-                new_balance,
-                new_rank,
+
+            tx.create(
+                daily_ref,
+                {
+                    "id": daily_id,
+                    "user_id": user_id,
+                    "claim_date": claim_date.isoformat(),
+                    "amount": amount,
+                    "claimed_at": now,
+                },
             )
-            return _row_to_player(updated), DailyRewardRecord(
-                id=int(daily_row["id"]),
-                user_id=daily_row["user_id"],
-                claim_date=daily_row["claim_date"],
-                amount=int(daily_row["amount"]),
-                claimed_at=daily_row["claimed_at"],
+            tx.create(
+                tx_ref,
+                {
+                    "id": tx_doc_id,
+                    "user_id": user_id,
+                    "amount": amount,
+                    "balance_after": new_balance,
+                    "tx_type": "daily_reward",
+                    "reason": "Daily reward claim",
+                    "reference_id": ref_id,
+                    "actor_id": user_id,
+                    "created_at": now,
+                },
+            )
+            tx.update(
+                player_ref,
+                {
+                    "coins": new_balance,
+                    "rank": new_rank,
+                    "last_activity": now,
+                },
+            )
+            return (
+                PlayerRecord(
+                    user_id=existing.user_id,
+                    username=existing.username,
+                    coins=new_balance,
+                    games_played=existing.games_played,
+                    wins=existing.wins,
+                    losses=existing.losses,
+                    challenges_completed=existing.challenges_completed,
+                    rank=new_rank,
+                    registered_at=existing.registered_at,
+                    last_activity=now,
+                ),
+                DailyRewardRecord(
+                    id=daily_id,
+                    user_id=user_id,
+                    claim_date=claim_date,
+                    amount=amount,
+                    claimed_at=now,
+                ),
             )
 
-    @staticmethod
-    def _to_tx(row: asyncpg.Record) -> TransactionRecord:
-        return TransactionRecord(
-            id=int(row["id"]),
-            user_id=row["user_id"],
-            amount=int(row["amount"]),
-            balance_after=int(row["balance_after"]),
-            tx_type=row["tx_type"],
-            reason=row["reason"],
-            reference_id=row["reference_id"],
-            actor_id=row["actor_id"],
-            created_at=row["created_at"],
-        )
+        try:
+            return await self._db.run_transaction(_tx_daily)
+        except AlreadyExists as exc:
+            raise DuplicateDailyClaimError(
+                f"Daily reward already claimed for {claim_date.isoformat()}."
+            ) from exc
 
 
 class GameRepository:
-    """Persistence for `game_history` and `game_players`."""
+    """Persistence for Firestore `game_history` and `game_players` collections."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
@@ -476,57 +692,87 @@ class GameRepository:
         status: str = "lobby",
         metadata: dict[str, Any] | None = None,
     ) -> GameHistoryRecord:
-        async with self._db.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO game_history (game_id, game_type, status, started_by, metadata)
-                VALUES ($1, $2, $3, $4, $5::jsonb)
-                RETURNING *;
-                """,
-                game_id,
-                game_type,
-                status,
-                started_by,
-                json.dumps(metadata or {}),
-            )
-            return self._to_history(row)
+        now = _utc_now()
+        doc_ref = self._db.collection("game_history").document(_safe_doc_id(game_id))
+        payload = {
+            "id": game_id,
+            "game_id": game_id,
+            "game_type": game_type,
+            "status": status,
+            "started_by": started_by,
+            "winner_id": None,
+            "winner_username": None,
+            "reward_amount": 0,
+            "player_count": 0,
+            "metadata": dict(metadata or {}),
+            "started_at": now,
+            "ended_at": None,
+        }
+        await self._db.run_sync(doc_ref.set, payload)
+        return GameHistoryRecord(
+            id=game_id,
+            game_id=game_id,
+            game_type=game_type,
+            status=status,
+            started_by=started_by,
+            winner_id=None,
+            winner_username=None,
+            reward_amount=0,
+            player_count=0,
+            metadata=dict(metadata or {}),
+            started_at=now,
+            ended_at=None,
+        )
 
     async def add_player(self, game_id: str, user_id: str, username: str) -> None:
-        async with self._db.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO game_players (game_id, user_id, username)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (game_id, user_id) DO UPDATE SET username = EXCLUDED.username;
-                """,
-                game_id,
-                user_id,
-                username,
+        gp_ref = self._db.collection("game_players").document(_game_player_doc_id(game_id, user_id))
+        game_ref = self._db.collection("game_history").document(_safe_doc_id(game_id))
+
+        def _tx_add_player(tx: Transaction) -> None:
+            gp_snap = gp_ref.get(transaction=tx)
+            game_snap = game_ref.get(transaction=tx)
+            now = _utc_now()
+            if gp_snap.exists:
+                tx.update(gp_ref, {"username": username})
+                return
+
+            tx.create(
+                gp_ref,
+                {
+                    "id": gp_ref.id,
+                    "game_id": game_id,
+                    "user_id": user_id,
+                    "username": username,
+                    "score": 0,
+                    "eliminated": False,
+                    "outcome": None,
+                    "rewarded": False,
+                    "joined_at": now,
+                },
             )
-            await conn.execute(
-                """
-                UPDATE game_history
-                SET player_count = (SELECT COUNT(*) FROM game_players WHERE game_id = $1)
-                WHERE game_id = $1;
-                """,
-                game_id,
-            )
+            if game_snap.exists:
+                data = game_snap.to_dict() or {}
+                curr_count = int(data.get("player_count", 0))
+                tx.update(game_ref, {"player_count": curr_count + 1})
+
+        await self._db.run_transaction(_tx_add_player)
 
     async def remove_player(self, game_id: str, user_id: str) -> None:
-        async with self._db.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM game_players WHERE game_id = $1 AND user_id = $2;",
-                game_id,
-                user_id,
-            )
-            await conn.execute(
-                """
-                UPDATE game_history
-                SET player_count = (SELECT COUNT(*) FROM game_players WHERE game_id = $1)
-                WHERE game_id = $1;
-                """,
-                game_id,
-            )
+        gp_ref = self._db.collection("game_players").document(_game_player_doc_id(game_id, user_id))
+        game_ref = self._db.collection("game_history").document(_safe_doc_id(game_id))
+
+        def _tx_remove_player(tx: Transaction) -> None:
+            gp_snap = gp_ref.get(transaction=tx)
+            game_snap = game_ref.get(transaction=tx)
+            if not gp_snap.exists:
+                return
+            tx.delete(gp_ref)
+            if game_snap.exists:
+                data = game_snap.to_dict() or {}
+                curr_count = int(data.get("player_count", 0))
+                tx.update(game_ref, {"player_count": max(0, curr_count - 1)})
+
+        await self._db.run_transaction(_tx_remove_player)
 
     async def update_player_result(
         self,
@@ -538,23 +784,24 @@ class GameRepository:
         outcome: str | None = None,
         rewarded: bool | None = None,
     ) -> None:
-        async with self._db.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE game_players
-                SET score = COALESCE($3, score),
-                    eliminated = COALESCE($4, eliminated),
-                    outcome = COALESCE($5, outcome),
-                    rewarded = COALESCE($6, rewarded)
-                WHERE game_id = $1 AND user_id = $2;
-                """,
-                game_id,
-                user_id,
-                score,
-                eliminated,
-                outcome,
-                rewarded,
-            )
+        gp_ref = self._db.collection("game_players").document(_game_player_doc_id(game_id, user_id))
+        updates: dict[str, Any] = {}
+        if score is not None:
+            updates["score"] = score
+        if eliminated is not None:
+            updates["eliminated"] = eliminated
+        if outcome is not None:
+            updates["outcome"] = outcome
+        if rewarded is not None:
+            updates["rewarded"] = rewarded
+        if not updates:
+            return
+
+        def _tx_update(tx: Transaction) -> None:
+            if gp_ref.get(transaction=tx).exists:
+                tx.update(gp_ref, updates)
+
+        await self._db.run_transaction(_tx_update)
 
     async def finish_game(
         self,
@@ -566,65 +813,44 @@ class GameRepository:
         reward_amount: int = 0,
         player_count: int | None = None,
     ) -> None:
-        async with self._db.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE game_history
-                SET status = $2,
-                    winner_id = $3,
-                    winner_username = $4,
-                    reward_amount = $5,
-                    player_count = COALESCE($6, player_count),
-                    ended_at = NOW()
-                WHERE game_id = $1;
-                """,
-                game_id,
-                status,
-                winner_id,
-                winner_username,
-                reward_amount,
-                player_count,
-            )
+        game_ref = self._db.collection("game_history").document(_safe_doc_id(game_id))
+        updates: dict[str, Any] = {
+            "status": status,
+            "winner_id": winner_id,
+            "winner_username": winner_username,
+            "reward_amount": reward_amount,
+            "ended_at": _utc_now(),
+        }
+        if player_count is not None:
+            updates["player_count"] = player_count
+
+        def _tx_finish(tx: Transaction) -> None:
+            if game_ref.get(transaction=tx).exists:
+                tx.update(game_ref, updates)
+
+        await self._db.run_transaction(_tx_finish)
 
     async def get_global_stats(self) -> dict[str, int]:
-        async with self._db.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT
-                    (SELECT COUNT(*) FROM players) AS total_players,
-                    (SELECT COUNT(*) FROM game_history WHERE status = 'completed') AS completed_games,
-                    (SELECT COALESCE(SUM(coins), 0) FROM players) AS total_coins;
-                """
+        players_coll = self._db.collection("players")
+        games_coll = self._db.collection("game_history")
+
+        def _fetch_stats() -> dict[str, int]:
+            total_players = _extract_agg_int(players_coll.count().get())
+            completed_games = _extract_agg_int(
+                games_coll.where(filter=FieldFilter("status", "==", "completed")).count().get()
             )
+            total_coins = _extract_agg_int(players_coll.sum("coins").get())
             return {
-                "total_players": int(row["total_players"]),
-                "completed_games": int(row["completed_games"]),
-                "total_coins": int(row["total_coins"]),
+                "total_players": total_players,
+                "completed_games": completed_games,
+                "total_coins": total_coins,
             }
 
-    @staticmethod
-    def _to_history(row: asyncpg.Record) -> GameHistoryRecord:
-        meta = row["metadata"]
-        if isinstance(meta, str):
-            meta = json.loads(meta)
-        return GameHistoryRecord(
-            id=int(row["id"]),
-            game_id=row["game_id"],
-            game_type=row["game_type"],
-            status=row["status"],
-            started_by=row["started_by"],
-            winner_id=row["winner_id"],
-            winner_username=row["winner_username"],
-            reward_amount=int(row["reward_amount"]),
-            player_count=int(row["player_count"]),
-            metadata=dict(meta or {}),
-            started_at=row["started_at"],
-            ended_at=row["ended_at"],
-        )
+        return await self._db.run_sync(_fetch_stats)
 
 
 class ModerationLogRepository:
-    """Audit trail for kicks, mutes, unmutes, and kickall actions."""
+    """Audit trail for kicks, mutes, unmutes, and kickall actions in Firestore."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
@@ -641,49 +867,50 @@ class ModerationLogRepository:
         success: bool = True,
         error_message: str | None = None,
     ) -> ModerationLogRecord:
-        async with self._db.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO moderation_logs (
-                    target_user_id, target_username, moderator_id,
-                    action, duration_seconds, reason, success, error_message
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                RETURNING *;
-                """,
-                target_user_id,
-                target_username,
-                moderator_id,
-                action,
-                duration_seconds,
-                reason,
-                success,
-                error_message,
-            )
-            return ModerationLogRecord(
-                id=int(row["id"]),
-                target_user_id=row["target_user_id"],
-                target_username=row["target_username"],
-                moderator_id=row["moderator_id"],
-                action=row["action"],
-                duration_seconds=row["duration_seconds"],
-                reason=row["reason"],
-                success=bool(row["success"]),
-                error_message=row["error_message"],
-                created_at=row["created_at"],
-            )
+        now = _utc_now()
+        doc_id = f"modlog_{uuid.uuid4().hex}"
+        doc_ref = self._db.collection("moderation_logs").document(doc_id)
+        payload = {
+            "id": doc_id,
+            "target_user_id": target_user_id,
+            "target_username": target_username,
+            "moderator_id": moderator_id,
+            "action": action,
+            "duration_seconds": duration_seconds,
+            "reason": reason,
+            "success": bool(success),
+            "error_message": error_message,
+            "created_at": now,
+        }
+        await self._db.run_sync(doc_ref.set, payload)
+        return ModerationLogRecord(
+            id=doc_id,
+            target_user_id=target_user_id,
+            target_username=target_username,
+            moderator_id=moderator_id,
+            action=action,
+            duration_seconds=duration_seconds,
+            reason=reason,
+            success=bool(success),
+            error_message=error_message,
+            created_at=now,
+        )
 
 
 class SettingsRepository:
-    """Key-value persistent settings for Superman mode and runtime flags."""
+    """Key-value persistent Firestore settings for Superman mode and runtime flags."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
 
     async def get_setting(self, key: str, default: str | None = None) -> str | None:
-        async with self._db.acquire() as conn:
-            val = await conn.fetchval("SELECT value FROM bot_settings WHERE key = $1;", key)
-            return val if val is not None else default
+        doc_ref = self._db.collection("bot_settings").document(_safe_doc_id(key))
+        snap = await self._db.run_sync(doc_ref.get)
+        if not snap.exists:
+            return default
+        data = snap.to_dict() or {}
+        val = data.get("value")
+        return str(val) if val is not None else default
 
     async def set_setting(
         self,
@@ -692,24 +919,35 @@ class SettingsRepository:
         *,
         updated_by: str | None = None,
     ) -> BotSettingRecord:
-        async with self._db.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO bot_settings (key, value, updated_by, updated_at)
-                VALUES ($1, $2, $3, NOW())
-                ON CONFLICT (key) DO UPDATE
-                SET value = EXCLUDED.value,
-                    updated_by = EXCLUDED.updated_by,
-                    updated_at = NOW()
-                RETURNING *;
-                """,
-                key,
-                value,
-                updated_by,
-            )
-            return BotSettingRecord(
-                key=row["key"],
-                value=row["value"],
-                updated_by=row["updated_by"],
-                updated_at=row["updated_at"],
-            )
+        now = _utc_now()
+        doc_ref = self._db.collection("bot_settings").document(_safe_doc_id(key))
+        payload = {
+            "key": key,
+            "value": value,
+            "updated_by": updated_by,
+            "updated_at": now,
+        }
+        await self._db.run_sync(doc_ref.set, payload, merge=True)
+        return BotSettingRecord(
+            key=key,
+            value=value,
+            updated_by=updated_by,
+            updated_at=now,
+        )
+
+
+__all__ = [
+    "DuplicateDailyClaimError",
+    "DuplicateRewardError",
+    "EconomyRepository",
+    "GameRepository",
+    "InsufficientBalanceError",
+    "ModerationLogRepository",
+    "ModeratorRepository",
+    "PlayerRepository",
+    "SettingsRepository",
+    "_daily_doc_id",
+    "_game_player_doc_id",
+    "_ref_tx_doc_id",
+    "_safe_doc_id",
+]

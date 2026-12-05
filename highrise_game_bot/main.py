@@ -17,7 +17,7 @@ from bot.connection import BotConnectionManager
 from commands.router import CommandRouter
 from config import BotConfig
 from database.db import DatabaseManager
-from database.migrations import run_migrations
+from database.migrations import ensure_firestore_initialized
 from database.repositories import (
     EconomyRepository,
     GameRepository,
@@ -93,7 +93,7 @@ def build_app_context(
     mod_log_repo: Any | None = None,
     settings_repo: Any | None = None,
 ) -> AppContext:
-    """Wire repositories, domain systems, game engine, and no-prefix command router."""
+    """Wire Firestore repositories, domain systems, game engine, and command router."""
     p_repo = player_repo or PlayerRepository(db, starting_coins=config.starting_coins)
     m_repo = moderator_repo or ModeratorRepository(db)
     e_repo = economy_repo or EconomyRepository(db)
@@ -155,18 +155,18 @@ def build_app_context(
 
 
 async def run_bot() -> None:
-    """Load config, connect PostgreSQL, run migrations, and supervise the bot loop."""
+    """Load config, initialize Firebase Cloud Firestore, acquire lock, and supervise bot loop."""
     config = BotConfig.from_env(require_runtime_secrets=True)
     setup_logging(
         level=config.log_level,
-        secrets=(config.bot_token, config.database_url),
+        secrets=config.extract_secret_values(),
     )
     logger = get_logger("main")
     logger.info(
         "Starting Highrise Ultimate Game Bot (room_id=%s, owner_id=%s, db=%s).",
         config.room_id,
         config.owner_id,
-        config.redacted_database_url,
+        config.redacted_firebase_target,
     )
 
     db = DatabaseManager(config)
@@ -177,11 +177,11 @@ async def run_bot() -> None:
             acquired = await db.acquire_instance_lock()
             if not acquired:
                 raise RuntimeError(
-                    "Another bot instance already holds the PostgreSQL advisory lock "
+                    "Another bot instance already holds the Firestore singleton lock "
                     f"for room_id={config.room_id}. Aborting duplicate startup."
                 )
 
-        await run_migrations(db)
+        await ensure_firestore_initialized(db)
         ctx = build_app_context(config, db)
         connection_manager = BotConnectionManager(config, ctx)
         ctx.shutdown_callback = connection_manager.request_shutdown
